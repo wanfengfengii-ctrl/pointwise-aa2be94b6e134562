@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "kind": "api",
+  "setup": [],
+  "start": ["sh", "-c", "[ \"$1\" = 127.0.0.1 ] || exit 2\nexec python3 -B -m fulfilment.service --port \"$2\"", "print-desk", "${POINTWISE_HOST}", "${POINTWISE_PORT}"],
+  "readiness_path": "/rejections",
+  "verify": ["python3", "-B", "check_project.py"],
+  "demo": ["python3", "-B", "demo.py"]
+}

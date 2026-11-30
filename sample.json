@@ -1,0 +1,10 @@
+{
+  "paper": {"width": 200, "height": 100},
+  "cut": {"axis": "x", "position": 100},
+  "art": {"text": "潮线", "rect": [0, 0, 100, 100]},
+  "card_rect": [100, 0, 200, 100],
+  "sheets": [
+    {"release_id": "R1", "job_id": "J1", "sheet_id": "S1", "action_id": "C1", "card": "作者 A"},
+    {"release_id": "R2", "job_id": "J2", "sheet_id": "S2", "action_id": "C2", "card": "作者 B"}
+  ]
+}
