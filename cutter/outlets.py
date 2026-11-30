@@ -11,13 +11,17 @@ class OutletPosition:
 
 
 class OutletController:
-    def __init__(self, journal):
+    def __init__(self, journal, retirements=None):
         self.journal = journal
+        self.retirements = retirements
 
     def eject(self, connection, action, kind):
         piece_kind(kind)
         if not action.cut_done:
             raise DeskError('cut_not_committed')
+        if kind == 'card' and self.retirements is not None \
+                and self.retirements.for_action(connection, action.action_id) is not None:
+            raise DeskError('card_outlet_retired')
         if action.opened(kind):
             for event in self.journal.read_occurrences(connection, sheet_id=action.sheet_id):
                 if event.kind == kind:

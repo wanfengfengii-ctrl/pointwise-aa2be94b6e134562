@@ -24,7 +24,7 @@ class CutService:
         if action is not None:
             if (action.job_id, action.sheet_id) != (request.job_id, request.sheet_id):
                 raise DeskError('cut_id_conflict')
-            return read_cut_status(connection, self.journal, request.action_id)
+            return read_cut_status(connection, self.journal, request.action_id, self.fixture.retirements)
 
         sheet, cut = check_feed(connection, self.jobs, request.job_id, request.sheet_id)
         if self.journal.read_sheet_action(connection, sheet.sheet_id) is not None:

@@ -7,4 +7,5 @@ def read_claim(register, claim_id):
         stored = register.find_claim(connection, claim_id)
     if stored is None:
         raise DeskError('unknown_claim', 404)
-    return ClaimResult.from_record(*stored)
+    request, receipt, reason = stored
+    return ClaimResult.from_record(request, receipt, reason)

@@ -1,13 +1,15 @@
 from cutter.journal import ClampRecord
 from cutter.outlets import OutletController
+from cutter.retirements import RetirementRecord
 from desk_common import DeskError
 from proof.geometry import CutLine
 
 
 class PaperFixture:
-    def __init__(self, journal):
+    def __init__(self, journal, retirements):
         self.journal = journal
-        self.outlets = OutletController(journal)
+        self.retirements = retirements
+        self.outlets = OutletController(journal, retirements)
 
     def clamp(self, connection, registration, slot, actual_cut):
         clamp = ClampRecord(registration.sheet_id, slot, actual_cut.axis, actual_cut.position)
@@ -32,3 +34,19 @@ class PaperFixture:
         if action is None:
             raise DeskError('unknown_cut', 404)
         return self.outlets.eject(connection, action, kind)
+
+    def retire_card(self, connection, request_id, action_id):
+        action = self.journal.read_action(connection, action_id)
+        if action is None:
+            raise DeskError('unknown_cut', 404)
+        if not action.cut_done:
+            raise DeskError('cut_not_committed')
+        existing = self.retirements.for_action(connection, action_id)
+        if existing is not None:
+            if existing.retirement_id != request_id:
+                raise DeskError('card_already_retired')
+            return existing
+        if action.card_opened:
+            raise DeskError('card_outlet_already_ejected')
+        record = RetirementRecord(request_id, action.action_id, action.sheet_id, action.job_id)
+        return self.retirements.save(connection, record)

@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from desk_common import DeskError, PIECES
 from receiving.ledger import ReceivedPiece
@@ -16,6 +16,7 @@ class PackageSnapshot:
     job_id: str
     release_id: str
     pieces: dict[str, PackagePiece]
+    rescue: dict | None = field(default=None)
 
 
 def build_package(registration, release, eligibility):

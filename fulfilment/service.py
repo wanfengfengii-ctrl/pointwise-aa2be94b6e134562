@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import os
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -14,10 +15,13 @@ from cutter.cuts import CutRequest, CutService
 from cutter.fixture import PaperFixture
 from cutter.journal import CutJournal
 from cutter.outcomes import PieceEvidence, read_cut_status, resolve_output
+from cutter.retirements import RetirementStore
 from desk_common import Database, DeskError, fields, identifier, integer_mm, piece_kind
 from fulfilment.history import read_claim
 from fulfilment.receipts import issue_or_replay
 from fulfilment.register import ClaimRequest, IssueRegister
+from fulfilment.rescue_store import RESCUE_POLICIES, RescueStore
+from fulfilment.rescues import RescueRequest, read_rescue_context, register_rescue
 from press.feed import check_feed, plan_feed
 from press.jobs import JobStore
 from press.progress import summarize_job_progress
@@ -64,18 +68,23 @@ def _ids(data, *names):
 
 
 class Workbench:
-    def __init__(self, directory, clock):
+    def __init__(self, directory, clock, policy='registration'):
+        if policy not in RESCUE_POLICIES:
+            raise ValueError('unknown rescue policy')
         self.clock = clock
+        self.policy = policy
         self.production = Database(directory / 'production.sqlite3')
         self.counter = Database(directory / 'counter.sqlite3')
         self.releases = ReleaseStore()
         self.sheets = SheetRegistry()
         self.jobs = JobStore(self.releases, self.sheets)
         self.journal = CutJournal()
-        self.fixture = PaperFixture(self.journal)
+        self.retirements = RetirementStore()
+        self.fixture = PaperFixture(self.journal, self.retirements)
         self.cuts = CutService(self.jobs, self.fixture, self.journal)
         self.ledger = IntakeLedger()
         self.register = IssueRegister(self.counter)
+        self.rescue_store = RescueStore()
         self.faults = CommitFaults()
 
     def initialize(self):
@@ -83,9 +92,11 @@ class Workbench:
             self.releases.initialize(connection)
             self.jobs.initialize(connection)
             self.journal.initialize(connection)
+            self.retirements.initialize(connection)
         with self.counter.session(write=True) as connection:
             self.ledger.initialize(connection)
             self.register.initialize(connection)
+            self.rescue_store.initialize(connection)
 
     def _job_view(self, connection, job_id):
         feed = plan_feed(connection, self.jobs, job_id)
@@ -175,8 +186,48 @@ class Workbench:
         result = issue_or_replay(
             self.register, self.ledger, request, self._production_source, self.clock,
             lambda phase: self.faults.hit('claim', request.claim_id, phase),
+            rescue_store=self.rescue_store,
         )
         return 200, asdict(result)
+
+    def _retire_card(self, body):
+        data = fields(body, ('request_id', 'action_id'))
+        request_id = identifier(data['request_id'], 'request_id')
+        action_id = identifier(data['action_id'], 'action_id')
+        with self.production.session(write=True) as connection:
+            record = self.fixture.retire_card(connection, request_id, action_id)
+        return 200, asdict(record)
+
+    def _register_rescue(self, body):
+        names = ('request_id', 'retirement_id', 'donor_receipt_id')
+        request = RescueRequest(**_ids(fields(body, names), *names))
+        with self.counter.session(write=True) as connection:
+            record = register_rescue(
+                connection, self.rescue_store, self.ledger, self.register, request, self.policy,
+                self._production_source, self._retirement_lookup,
+            )
+        return 200, self._rescue_view(record, issued_to=None)
+
+    def _read_retirement(self, connection, retirement_id):
+        record = self.retirements.read(connection, retirement_id)
+        if record is None:
+            raise DeskError('unknown_retirement', 404)
+        return record
+
+    def _retirement_lookup(self, retirement_id):
+        with self.production.session() as connection:
+            return self._read_retirement(connection, retirement_id)
+
+    def _rescue_view(self, record, issued_to):
+        return {
+            'request_id': record.request_id,
+            'retirement_id': record.retirement_id,
+            'donor_receipt_id': record.donor_receipt_id,
+            'recipient_sheet_id': record.recipient_sheet_id,
+            'donor_sheet_id': record.donor_sheet_id,
+            'policy': record.policy,
+            'issued_to': issued_to,
+        }
 
     def post(self, path, body):
         routes = {
@@ -185,8 +236,10 @@ class Workbench:
             '/fixture/clamps': self._clamp,
             '/cuts': self._cut,
             '/fixture/advance': self._advance,
+            '/fixture/retire-card': self._retire_card,
             '/receipts': self._receive,
             '/claims': self._claim,
+            '/card-rescues': self._register_rescue,
         }
         operation = routes.get(path)
         if operation is None:
@@ -202,7 +255,9 @@ class Workbench:
                 action = self.journal.read_sheet_action(production_connection, sheet_id)
                 status = None
                 if action is not None:
-                    status = read_cut_status(production_connection, self.journal, action.action_id)
+                    status = read_cut_status(
+                        production_connection, self.journal, action.action_id, self.retirements
+                    )
         pending = list_pending_pieces(received, status)
         return {'received': asdict(received), 'pending': [asdict(piece) for piece in pending]}
 
@@ -214,12 +269,26 @@ class Workbench:
             return 200, {'rejections': [asdict(item) for item in rejections]}
         if len(parts) == 3 and parts[0] == 'sheets' and parts[2] == 'pending':
             return 200, self._pending(identifier(parts[1], 'sheet_id'))
+        if len(parts) == 3 and parts[:2] == ['fixture', 'retire-card']:
+            retirement_id = identifier(parts[2], 'retirement_id')
+            with self.production.session() as connection:
+                record = self._read_retirement(connection, retirement_id)
+            return 200, asdict(record)
         if len(parts) != 2:
             raise DeskError('unknown_route', 404)
         route, key = parts
-        if route not in ('cuts', 'jobs', 'releases', 'receipts', 'claims'):
+        if route not in ('cuts', 'jobs', 'releases', 'receipts', 'claims', 'card-rescues'):
             raise DeskError('unknown_route', 404)
         key = identifier(key, 'id')
+        if route == 'card-rescues':
+            with self.counter.session() as connection:
+                record = self.rescue_store.read(connection, key)
+                if record is None:
+                    raise DeskError('unknown_rescue', 404)
+                context = read_rescue_context(
+                    connection, self.rescue_store, self.ledger, record.recipient_sheet_id
+                )
+            return 200, self._rescue_view(record, context.issued_to)
         if route == 'claims':
             return 200, asdict(read_claim(self.register, key))
         if route == 'receipts':
@@ -233,7 +302,7 @@ class Workbench:
                 if release is None:
                     raise DeskError('unknown_release', 404)
                 return 200, asdict(release)
-            result = read_cut_status(connection, self.journal, key)
+            result = read_cut_status(connection, self.journal, key, self.retirements)
             if result is None:
                 raise DeskError('unknown_cut', 404)
             return 200, asdict(result)
@@ -283,10 +352,10 @@ class LocalHTTPHandler(BaseHTTPRequestHandler):
         self._dispatch('GET')
 
 
-def build_service(state_dir, clock=None):
+def build_service(state_dir, clock=None, policy='registration'):
     directory = Path(state_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    service = Workbench(directory, _utc_now if clock is None else clock)
+    service = Workbench(directory, _utc_now if clock is None else clock, policy)
     service.initialize()
     return service
 
@@ -313,8 +382,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='社区版画节本机制印服务')
     parser.add_argument('--state', default='./desk-state')
     parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument(
+        '--rescue-policy', choices=RESCUE_POLICIES,
+        default=os.environ.get('CARD_RESCUE_POLICY', 'registration'),
+        help='补配划拨口径：registration（登记保留）或 first_issue（先签得卡）',
+    )
     args = parser.parse_args(argv)
-    with make_http_server(build_service(args.state), args.port) as server:
+    with make_http_server(build_service(args.state, policy=args.rescue_policy), args.port) as server:
         print(f'http://127.0.0.1:{server.server_port}', flush=True)
         try:
             server.serve_forever()

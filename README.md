@@ -26,6 +26,11 @@ POST 使用 `Content-Type: application/json` 和 JSON 对象。业务编号使�
 6. 实际收件后，向 `POST /receipts` 提交 `receipt_id`、`occurrence_id`、`sheet_id` 和 `kind`。成功响应中的 `receipt` 是首次有效实收，`state` 是当前齐套状态。`GET /receipts/{receipt_id}` 读回有效实收及当前状态。`GET /sheets/{sheet_id}/pending` 可区分 `awaiting_output` 和 `awaiting_intake`。`GET /rejections` 按记录顺序查阅拒收。
 7. `POST /claims` 接收 `claim_id` 和 `sheet_id`。缺联时返回 `waiting` 和 `receipt: null`。齐套时返回 `issued` 和固定首执，内含签发时刻、首次领取号、两联正文和实际出处。同张再次申请可以用新号引用首执。
 8. 换班后，`GET /claims/{claim_id}` 读取该号已提交的待件或签发结果。待件号要通过同参 POST 重新裁定。已有首执时可按原号 POST 或 GET 复领，时刻和内容均保持原样。
+9. 裁切员对已切开且卡口尚未实出的原张，向 `POST /fixture/retire-card` 提交 `request_id` 和 `action_id` 办理永久停出，返回 `retirement_id`（即 `request_id`）、`action_id`、`sheet_id`、`job_id`。`GET /fixture/retire-card/{request_id}` 复领同一原执。停出与首出互斥：卡口先实出时停出返回 409；停出先成后，`GET /cuts/{action_id}` 的卡口 `state` 为 `retired`、`evidence` 为 `null`，再推进卡口返回 409，作品口照常。同切口已有停出原执时另号申请返回 409。
+10. 柜台向 `POST /card-rescues` 提交 `request_id`、`retirement_id` 和 `donor_receipt_id` 登记补配。受援原张由停出原执确定且须已实收作品；供卡取自另一原张已实收的来源卡，冻结版号必须相同。每张受援原张和每张供卡各只成功登记一次，已随正式领件签出的卡不可登记。响应含 `request_id`、`retirement_id`、`donor_receipt_id`、`recipient_sheet_id`、`donor_sheet_id`、`policy`；`GET /card-rescues/{request_id}` 另返回 `issued_to`（卡随正式领件签出时为领件原张号，否则为 `null`）。口径由服务统一配置：`registration` 表示登记即保留给受援原张，供卡原张齐套也须等待；`first_issue` 表示普通套与补配套先签者得卡。
+11. 补配套仍走 `POST /claims`。因划拨失去用卡资格时返回 200、`state: "waiting"`、`receipt: null` 与说明 `reason`；成功签发的补配首执中 `receipt.package.sheet_id` 指向受援原张，`receipt.package.rescue` 记录 `request_id` 与 `retirement_id`，两联 `source` 各自保留真实原张、作业、切口、实出发生号及首次有效收件号（供卡仍以供卡原张核收，原收件号可继续查得实收）。
+
+划拨口径默认 `registration`，可用启动参数 `--rescue-policy {registration,first_issue}` 或环境变量 `CARD_RESCUE_POLICY` 选定，重开同一状态目录时沿用启动方指定的口径。字段细节见 CARD_RESCUE.md。
 
 输入结构错误返回 400，未知编号返回 404，作业和实体归属冲突、装夹设置冲突、已占用号异参返回 409。不可定版的校样及针对伪件、错张、错联的核收返回 422。校样错误附联别，核收拒绝保留交班记录。拒收不占用有效收件号。正常操作及可续办的待件状态返回 200，定版和装印登记返回 201。
 
